@@ -77,10 +77,59 @@ class CollectorTest(unittest.TestCase):
     def test_market_failure_does_not_prevent_other_markets_from_running(self):
         markets = collector.parse_markets("USDC/USDT,PYUSD/USDT")
         with patch.object(collector, "run_round", side_effect=[ccxt.NetworkError("offline"), False]) as run:
-            catch_up, succeeded = collector.collect_markets(None, None, [(market, None) for market in markets])
+            catch_up, succeeded = collector.collect_markets({"okx": None}, None, [(market, None) for market in markets])
         self.assertFalse(catch_up)
         self.assertEqual(succeeded, 1)
         self.assertEqual(run.call_count, 2)
+
+    def test_kraken_excludes_in_progress_candle_and_preserves_base_volume(self):
+        class KrakenFixture:
+            id = "kraken"
+
+            def load_markets(self):
+                pass
+
+            def market(self, symbol):
+                return {"id": "DAIUSD", "base": "DAI", "quote": "USD", "spot": True}
+
+            def public_get_ohlc(self, params):
+                return {"error": [], "result": {"DAIUSD": [
+                    [str(START // 1000), "1", "1.01", "0.99", "1", "1", "12.5", "1"],
+                    [(START + MINUTE) // 1000, "1", "1", "1", "1", "1", "0", 0],
+                ], "last": (START + MINUTE) // 1000}}
+
+        market = collector.Market("DAI", "USD", "kraken")
+        rows = collector.fetch_batch(KrakenFixture(), START, START + 2 * MINUTE, market)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][2:], ("1", "1.01", "0.99", "1", "12.5", "kraken"))
+
+    def test_gate_uses_close_flag_and_base_volume(self):
+        class GateFixture:
+            id = "gateio"
+
+            def load_markets(self):
+                pass
+
+            def market(self, symbol):
+                return {"id": "USDY_USDT", "base": "USDY", "quote": "USDT", "spot": True}
+
+            def public_spot_get_candlesticks(self, params):
+                return [
+                    [str(START // 1000), "115.9", "1.159", "1.16", "1.15", "1.155", "100", "true"],
+                    [str((START + MINUTE) // 1000), "0", "1.159", "1.159", "1.159", "1.159", "0", "false"],
+                ]
+
+        market = collector.Market("USDY", "USDT", "gateio")
+        rows = collector.fetch_batch(GateFixture(), START, START + 2 * MINUTE, market)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][2:], ("1.155", "1.16", "1.15", "1.159", "100", "gateio"))
+
+    def test_source_selection_and_asset_identity(self):
+        dai, eurc, usdy, ustc, usdc = collector.parse_markets("DAI/USD,EURC/EUR,USDY/USDT,USTC/USDT,USDC/USDT")
+        self.assertEqual([market.source for market in (dai, eurc, usdy, ustc, usdc)],
+                         ["ccxt:kraken", "ccxt:kraken", "ccxt:gateio", "ccxt:gateio", "ccxt:okx"])
+        self.assertEqual(usdc.asset_id, "ccxt.usdc-usdt")
+        self.assertNotEqual(collector.Market("USDC", "USDT", "kraken").file_prefix, usdc.file_prefix)
 
     def test_loop_defaults_to_all_markets_and_bootstraps_new_assets(self):
         with TemporaryDirectory() as folder:
