@@ -55,6 +55,46 @@ class OKXFixture:
 
 
 class CollectorTest(unittest.TestCase):
+    def test_pending_files_are_kept_separate_by_market(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            binary = root / "importer"
+            binary.touch()
+            pending = root / "pending"
+            usdc, usdt = collector.parse_markets("USDC/USDT,USDT/USD")
+            rows = [(START // 1000, collector.utc_label(START), "1", "1", "1", "1", "10", "okx")]
+            collector.save_batch(pending, rows, usdc)
+            collector.save_batch(pending, rows, usdt)
+            with patch.object(collector.subprocess, "run") as invoke:
+                collector.Importer(binary, pending, usdt, auto_detect=True).flush()
+            command = invoke.call_args.args[0]
+            self.assertEqual(command[command.index("-asset-id") + 1], "ccxt.usdt-usd")
+            self.assertEqual(command[command.index("-quote") + 1], "USD")
+            self.assertIn("-auto-detect", command)
+            self.assertEqual(len(list(pending.glob(usdc.file_prefix + "*.csv"))), 1)
+            self.assertFalse(list(pending.glob(usdt.file_prefix + "*.csv")))
+
+    def test_market_failure_does_not_prevent_other_markets_from_running(self):
+        markets = collector.parse_markets("USDC/USDT,PYUSD/USDT")
+        with patch.object(collector, "run_round", side_effect=[ccxt.NetworkError("offline"), False]) as run:
+            catch_up, succeeded = collector.collect_markets(None, None, [(market, None) for market in markets])
+        self.assertFalse(catch_up)
+        self.assertEqual(succeeded, 1)
+        self.assertEqual(run.call_count, 2)
+
+    def test_loop_defaults_to_all_markets_and_bootstraps_new_assets(self):
+        with TemporaryDirectory() as folder:
+            binary = Path(folder) / "importer"
+            binary.touch()
+            with patch.object(collector, "make_exchange"), \
+                    patch.object(collector, "collect_markets", side_effect=KeyboardInterrupt) as run, \
+                    patch.object(collector.time, "time_ns", return_value=START * 1_000_000):
+                self.assertEqual(collector.main(["--loop", "--import-bin", str(binary)]), 0)
+        _, args, jobs = run.call_args.args
+        self.assertEqual(args.bootstrap_from, START - 10 * MINUTE)
+        self.assertEqual(tuple(market for market, _ in jobs), collector.LIVE_MARKETS)
+        self.assertTrue(all(importer.auto_detect for _, importer in jobs))
+
     def test_fixed_range_keeps_gaps_and_ignores_open_candle(self):
         now = START + 202 * MINUTE
         with TemporaryDirectory() as folder:

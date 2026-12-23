@@ -1,7 +1,8 @@
-"""Collect closed OKX USDC/USDT one-minute candles."""
+"""Collect closed OKX spot one-minute candles."""
 
 import argparse
 import csv
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import logging
@@ -21,15 +22,52 @@ else:
     from ohlcv_pages import MINUTE_MS, iter_minute_rows, make_exchange
 
 
-EXCHANGE, SYMBOL, BASE, QUOTE = "okx", "USDC/USDT", "USDC", "USDT"
-ASSET_ID, SOURCE, INTERVAL = "ccxt.usdc-usdt", "ccxt:okx", "1m"
-FILE_PREFIX = "okx_usdc-usdt_1m_"
+EXCHANGE, SOURCE, INTERVAL = "okx", "ccxt:okx", "1m"
+
+
+@dataclass(frozen=True)
+class Market:
+    base: str
+    quote: str
+
+    @property
+    def symbol(self):
+        return f"{self.base}/{self.quote}"
+
+    @property
+    def asset_id(self):
+        return f"ccxt.{self.base.lower()}-{self.quote.lower()}"
+
+    @property
+    def file_prefix(self):
+        return f"okx_{self.base.lower()}-{self.quote.lower()}_1m_"
+
+
+DEFAULT_MARKET = Market("USDC", "USDT")
+LIVE_MARKETS = (
+    DEFAULT_MARKET, Market("USDT", "USD"), Market("PYUSD", "USDT"),
+    Market("RLUSD", "USDT"), Market("USD1", "USDT"), Market("USDG", "USDT"),
+    Market("USDS", "USDT"),
+)
 MAX_BATCH_MS = 1_440 * MINUTE_MS
 LOOKBACK_MS = 2 * MINUTE_MS
 CLOSE_DELAY_SECONDS = 5
 COLUMNS = ("timestamp", "datetime", "open", "high", "low", "close", "volume", "exchange")
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 LOG = logging.getLogger("ohlcv")
+
+
+def parse_markets(value):
+    markets = []
+    for symbol in value.split(","):
+        symbol = symbol.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{1,20}/[A-Z0-9]{1,16}", symbol):
+            raise argparse.ArgumentTypeError("交易对格式为 BASE/QUOTE，多个交易对以逗号分隔")
+        market = Market(*symbol.split("/"))
+        if market.base == market.quote or market in markets:
+            raise argparse.ArgumentTypeError(f"无效或重复交易对: {symbol}")
+        markets.append(market)
+    return markets
 
 
 def utc_label(stamp_ms):
@@ -60,10 +98,10 @@ def decimal_text(value):
     return format(Decimal(value), "f")
 
 
-def fetch_batch(exchange, start_ms, end_ms):
+def fetch_batch(exchange, start_ms, end_ms, market=DEFAULT_MARKET):
     rows = []
     next_expected = start_ms
-    for stamp, values in iter_minute_rows(exchange, SYMBOL, start_ms, end_ms, confirmed=True):
+    for stamp, values in iter_minute_rows(exchange, market.symbol, start_ms, end_ms, confirmed=True):
         try:
             if stamp % MINUTE_MS:
                 raise ValueError("开盘时间未对齐整分钟")
@@ -73,19 +111,19 @@ def fetch_batch(exchange, start_ms, end_ms):
                 raise ValueError("开盘价、最高价、最低价和收盘价不一致")
         except ValueError as error:
             raise ValueError(f"{utc_label(stamp)} 的 K 线校验失败: {error}") from error
-        log_gap(next_expected, stamp)
+        log_gap(next_expected, stamp, market)
         next_expected = stamp + MINUTE_MS
         rows.append((stamp // 1000, utc_label(stamp), *cleaned, EXCHANGE))
-    log_gap(next_expected, end_ms)
+    log_gap(next_expected, end_ms, market)
     LOG.info("%s %s %s [%s, %s) 收到 %d 根已收盘 K 线",
-             EXCHANGE, SYMBOL, INTERVAL, utc_label(start_ms), utc_label(end_ms), len(rows))
+             EXCHANGE, market.symbol, INTERVAL, utc_label(start_ms), utc_label(end_ms), len(rows))
     return rows
 
 
-def log_gap(start_ms, end_ms):
+def log_gap(start_ms, end_ms, market=DEFAULT_MARKET):
     if start_ms < end_ms:
-        LOG.warning("缺少 %d 根 K 线 [%s, %s)，保留缺口，可用 --start/--end 补抓",
-                    (end_ms - start_ms) // MINUTE_MS, utc_label(start_ms), utc_label(end_ms))
+        LOG.warning("%s 缺少 %d 根 K 线 [%s, %s)，保留缺口，可用 --start/--end 补抓",
+                    market.symbol, (end_ms - start_ms) // MINUTE_MS, utc_label(start_ms), utc_label(end_ms))
 
 
 def sync_directory(directory):
@@ -97,13 +135,13 @@ def sync_directory(directory):
             os.close(fd)
 
 
-def save_batch(directory, rows):
+def save_batch(directory, rows, market=DEFAULT_MARKET):
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{FILE_PREFIX}{rows[0][0]:012d}_{rows[-1][0]:012d}_{uuid4().hex}.csv"
+    path = directory / f"{market.file_prefix}{rows[0][0]:012d}_{rows[-1][0]:012d}_{uuid4().hex}.csv"
     temporary = None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
-                                dir=directory, prefix=FILE_PREFIX, suffix=".tmp",
+                                dir=directory, prefix=market.file_prefix, suffix=".tmp",
                                 delete=False) as output:
             temporary = Path(output.name)
             writer = csv.writer(output)
@@ -122,15 +160,17 @@ def save_batch(directory, rows):
 class Importer:
     """CLI boundary for the next step: a precompiled Go importer."""
 
-    def __init__(self, binary, pending):
+    def __init__(self, binary, pending, market=DEFAULT_MARKET, *, auto_detect=False):
         if not binary.is_file():
             raise ValueError(f"找不到 Go 导入工具: {binary}")
         self.binary = str(binary.absolute())
         self.pending = pending
+        self.market = market
+        self.auto_detect = auto_detect
 
     def latest(self):
         result = subprocess.run(
-            [self.binary, "-latest-open-time", "-asset-id", ASSET_ID, "-source", SOURCE, "-interval", INTERVAL],
+            [self.binary, "-latest-open-time", "-asset-id", self.market.asset_id, "-source", SOURCE, "-interval", INTERVAL],
             check=True, stdout=subprocess.PIPE, text=True, encoding="utf-8", timeout=30,
         ).stdout.strip()
         if not result:
@@ -141,13 +181,13 @@ class Importer:
             raise ValueError("导入工具返回的最新开盘时间无效") from error
 
     def flush(self):
-        for path in sorted(self.pending.glob(f"{FILE_PREFIX}*.csv")):
+        for path in sorted(self.pending.glob(f"{self.market.file_prefix}*.csv")):
+            command = [self.binary, "-file", str(path), "-asset-id", self.market.asset_id, "-symbol", self.market.base,
+                       "-quote", self.market.quote, "-source", "ccxt", "-interval", INTERVAL, "-timezone", "UTC", "-anchor="]
+            if self.auto_detect:
+                command.append("-auto-detect")
             try:
-                subprocess.run(
-                    [self.binary, "-file", str(path), "-asset-id", ASSET_ID, "-symbol", BASE,
-                     "-quote", QUOTE, "-source", "ccxt", "-interval", INTERVAL, "-timezone", "UTC", "-anchor="],
-                    check=True, timeout=120,
-                )
+                subprocess.run(command, check=True, timeout=120)
             except (OSError, subprocess.SubprocessError):
                 LOG.error("入库失败，待处理批次已保留: %s", path)
                 raise
@@ -156,7 +196,9 @@ class Importer:
             LOG.info("入库成功: %s", path.name)
 
 
-def run_round(exchange, args, importer=None, *, now_ms=None):
+def run_round(exchange, args, importer=None, *, now_ms=None, market=DEFAULT_MARKET):
+    if importer is not None and importer.market != market:
+        raise ValueError("采集交易对与导入资产不一致")
     if importer is not None:
         importer.flush()
     now_ms = time.time_ns() // 1_000_000 if now_ms is None else now_ms
@@ -177,7 +219,7 @@ def run_round(exchange, args, importer=None, *, now_ms=None):
                 raise ValueError("数据库最新开盘时间尚未收盘，请核对数据库记录和服务器时钟")
             floor = args.bootstrap_from if args.bootstrap_from is not None and args.bootstrap_from <= latest else 0
             start = max(floor, latest - LOOKBACK_MS)
-            LOG.info("数据库最新开盘时间: %s", utc_label(latest))
+            LOG.info("%s 数据库最新开盘时间: %s", market.symbol, utc_label(latest))
         end = min(cutoff, start + MAX_BATCH_MS)
     if start >= end:
         LOG.info("指定起点还没有已收盘的 K 线: %s", utc_label(start))
@@ -185,9 +227,9 @@ def run_round(exchange, args, importer=None, *, now_ms=None):
 
     rows = []
     for first in range(start, end, MAX_BATCH_MS):
-        rows = fetch_batch(exchange, first, min(first + MAX_BATCH_MS, end))
+        rows = fetch_batch(exchange, first, min(first + MAX_BATCH_MS, end), market)
         if rows:
-            save_batch(importer.pending if importer is not None else args.output_dir, rows)
+            save_batch(importer.pending if importer is not None else args.output_dir, rows, market)
             if importer is not None:
                 importer.flush()
     # If the batch advanced the database and backlog remains, catch up now.
@@ -195,11 +237,24 @@ def run_round(exchange, args, importer=None, *, now_ms=None):
                 and (latest is None or rows[-1][0] * 1000 > latest))
 
 
+def collect_markets(exchange, args, jobs):
+    catch_up = False
+    succeeded = 0
+    for market, importer in jobs:
+        try:
+            catch_up |= run_round(exchange, args, importer, market=market)
+            succeeded += 1
+        except (ccxt.BaseError, ValueError, OSError, subprocess.SubprocessError) as error:
+            LOG.error("%s 采集或入库失败: %s", market.symbol, error)
+    return catch_up, succeeded
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="采集 OKX USDC/USDT 已收盘的 1 分钟 K 线")
+    parser = argparse.ArgumentParser(description="采集 OKX 现货已收盘的 1 分钟 K 线")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--once", action="store_true", help="运行一轮；未指定导入工具时只保存 CSV")
     mode.add_argument("--loop", action="store_true", help="持续采集；需要新版 Go 导入工具")
+    parser.add_argument("--symbols", type=parse_markets, help="逗号分隔交易对；单轮默认 USDC/USDT，循环默认七个稳定币交易对")
     parser.add_argument("--start", type=parse_utc, help="固定区间起点（包含），例如 2026-11-09T00:00:00Z")
     parser.add_argument("--end", type=parse_utc, help="固定区间终点（不包含），仅用于 --once")
     parser.add_argument("--bootstrap-from", type=parse_utc, help="数据库没有记录时的首次采集起点")
@@ -217,23 +272,26 @@ def main(argv=None):
         parser.error("指定固定时间区间时不使用 --bootstrap-from")
     if args.output_dir.resolve() == args.pending_dir.resolve():
         parser.error("预览 CSV 和待入库 CSV 必须使用不同的目录")
+    if args.loop and args.bootstrap_from is None:
+        args.bootstrap_from = (time.time_ns() // 1_000_000 // MINUTE_MS - 10) * MINUTE_MS
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%Y-%m-%dT%H:%M:%SZ")
     logging.Formatter.converter = time.gmtime
     try:
-        importer = Importer(args.import_bin, args.pending_dir.resolve()) if args.import_bin else None
+        markets = args.symbols or (LIVE_MARKETS if args.loop else (DEFAULT_MARKET,))
+        jobs = [(market, Importer(args.import_bin, args.pending_dir.resolve(), market, auto_detect=args.loop)
+                 if args.import_bin else None) for market in markets]
         proxies = {"http": args.proxy, "https": args.proxy} if args.proxy else None
         exchange = make_exchange(EXCHANGE, proxies, spot_only=True)
         if args.once:
-            run_round(exchange, args, importer)
-            return 0
+            _, succeeded = collect_markets(exchange, args, jobs)
+            return 0 if succeeded == len(jobs) else 1
         delay = 5
         while True:
-            try:
-                catch_up = run_round(exchange, args, importer)
-            except (ccxt.NetworkError, subprocess.SubprocessError) as error:
-                LOG.warning("采集或导入暂时失败，%d 秒后重试 (%s)", delay, type(error).__name__)
+            catch_up, succeeded = collect_markets(exchange, args, jobs)
+            if not succeeded:
+                LOG.warning("所有交易对暂时失败，%d 秒后重试", delay)
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
                 continue
